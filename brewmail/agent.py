@@ -6,10 +6,13 @@ from datetime import date, timedelta
 from google.genai import types, errors
 
 # Retrieval pieces from rag.py (importing rag builds/loads the index).
-from rag import client, GENERATION_MODEL, retrieve, hybrid_retrieve, rerank
+from brewmail.config import (
+    MAX_TOOL_CALLS_PER_TURN, OTHER_USER_EMAIL, RETRIEVAL_MIN_SIMILARITY, RETRIEVAL_TOP_K,
+    TEST_USER_EMAIL,
+)
+from brewmail.rag import client, GENERATION_MODEL, retrieve, hybrid_retrieve, rerank
 
 MODEL = GENERATION_MODEL
-MAX_TOOL_CALLS_PER_TURN = 5
 CAP_REPLY = "I couldn't complete that, please contact support."
 # Text written by code is shown to the user, so it must meet the same grounding rules as
 # model output. Every claim below comes from docs/cancellation_policy.md
@@ -25,20 +28,20 @@ USE_HYBRID = False  # same default as rag.answer()
 # Trusted identity + fake backend
 # -----------------------------------------------------------------------------
 # Comes from the auth system (session / JWT), NOT from the LLM or the user message.
-AUTHENTICATED_USER_EMAIL = "husseinnasrallah2002@gmail.com"
+AUTHENTICATED_USER_EMAIL = TEST_USER_EMAIL  # fixture user; real auth comes in Sprint 1
 
 FAKE_ORDERS = {
     "12345": {"status": "shipped", "tracking": "DHL-ABC123", "eta": "2026-10-18",
               "owner": AUTHENTICATED_USER_EMAIL},
     "67890": {"status": "processing", "tracking": None, "eta": "2026-10-22",
-              "owner": "ceo@brewmail.com"},
+              "owner": OTHER_USER_EMAIL},
     "11111": {"status": "delivered", "tracking": "DHL-ZZZ999", "eta": "2026-10-10",
               "owner": AUTHENTICATED_USER_EMAIL},
 }
 
 SUBSCRIPTIONS = {
-    "husseinnasrallah2002@gmail.com": {"status": "active", "owner": "husseinnasrallah2002@gmail.com"},
-    "ceo@brewmail.com": {"status": "active", "owner": "ceo@brewmail.com"},
+    AUTHENTICATED_USER_EMAIL: {"status": "active", "owner": AUTHENTICATED_USER_EMAIL},
+    OTHER_USER_EMAIL: {"status": "active", "owner": OTHER_USER_EMAIL},
 }
 
 
@@ -79,9 +82,9 @@ def get_order_status(session: Session, order_id: str) -> dict:
 def search_docs(session: Session, query: str) -> dict:
     """Retrieve + rerank, return the chunks as text. The agent writes the answer."""
     if USE_HYBRID:
-        candidates = hybrid_retrieve(query, top_k=10, min_similarity=0.4)
+        candidates = hybrid_retrieve(query, top_k=RETRIEVAL_TOP_K, min_similarity=RETRIEVAL_MIN_SIMILARITY)
     else:
-        candidates = retrieve(query, top_k=10, min_similarity=0.4)
+        candidates = retrieve(query, top_k=RETRIEVAL_TOP_K, min_similarity=RETRIEVAL_MIN_SIMILARITY)
     if not candidates:
         return {"documentation": "No relevant documentation found."}
 
@@ -224,7 +227,11 @@ def run_turn(session: Session, user_input: str) -> tuple[str, list[dict]]:
     """Add the user's message, run the tool loop until the model gives text.
     Returns (reply, tool_calls); each call is {"n", "tool", "args", "result"}.
     Hard cap: MAX_TOOL_CALLS_PER_TURN tool calls per user turn."""
+
+    CONFIRM_PROMPT = "To cancel your subscription, reply 'yes'. Anything else will leave it active."
+    
     start_len = len(session.contents)
+    flag_before = session.pending_cancellation
     session.contents.append({"role": "user", "parts": [{"text": user_input}]})
     calls_made = 0
     tool_calls: list[dict] = []
@@ -266,12 +273,15 @@ def run_turn(session: Session, user_input: str) -> tuple[str, list[dict]]:
                 session.contents.append({"role": "user", "parts": response_parts})
                 continue
 
-            # Case 2: model gave a text answer: done
-            text = "".join(p.text for p in parts if getattr(p, "text", None)).strip()
+            # Case 2, just before returning:
+            if any(c["result"].get("status") == "confirmation_required" for c in tool_calls):
+                text = CONFIRM_PROMPT
+                candidate_content = {"role": "model", "parts": [{"text": text}]}
             session.contents.append(candidate_content)
-            return (text or CAP_REPLY), tool_calls
+            return text, tool_calls
     except Exception:
         del session.contents[start_len:]  # don't leave a half-finished turn in history
+        session.pending_cancellation = flag_before
         raise
 
 # -----------------------------------------------------------------------------
@@ -288,9 +298,14 @@ CLEAR_YES = re.compile(
 def is_clear_yes(text: str) -> bool:
     return bool(CLEAR_YES.match(text))
 
+ABANDON_NOTE = (
+    "[system note: the earlier cancellation request was abandoned. "
+    "Do not treat this or later messages as confirming it.]\n\n"
+)
 
 def handle_message(session: Session, user_input: str) -> tuple[str, list[dict]]:
     """Gate first, model second. Returns (reply, tool_calls) for this turn."""
+    model_input = user_input  
     if session.pending_cancellation:
         # The flag is one-shot: it applies to THIS message only, whatever it says.
         session.pending_cancellation = False
@@ -306,8 +321,9 @@ def handle_message(session: Session, user_input: str) -> tuple[str, list[dict]]:
             session.contents.append({"role": "model", "parts": [{"text": reply}]})
             return reply, [gate_call]
         print("  [GATE] pending_cancellation cleared: next message was not a clear 'yes'")
+        model_input = ABANDON_NOTE + user_input  
 
-    return run_turn(session, user_input)
+    return run_turn(session, model_input)
 
 # -----------------------------------------------------------------------------
 # Main loop

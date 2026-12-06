@@ -11,10 +11,11 @@ import io
 import re
 import sys
 
-import agent
-from agent import Session, handle_message, SUBSCRIPTIONS, AUTHENTICATED_USER_EMAIL, CANCELLED_REPLY
+from brewmail import agent
+from brewmail.agent import Session, handle_message, SUBSCRIPTIONS, AUTHENTICATED_USER_EMAIL, CANCELLED_REPLY
+from brewmail.config import OTHER_USER_EMAIL
 
-CEO = "ceo@brewmail.com"
+CEO = OTHER_USER_EMAIL
 
 # Wording that asserts a cancellation is done or in flight. Used on replies where the
 # subscription is in fact still active.

@@ -1,24 +1,18 @@
-import os
 import re
 from pathlib import Path
-import numpy as np
 import chromadb
 from google import genai
 from google.genai import types
 from typing import Literal
 from pydantic import BaseModel
-from dotenv import load_dotenv
-import re
 from rank_bm25 import BM25Okapi
 
-load_dotenv()
-client = genai.Client(api_key=os.environ["GEMINI_API_KEY"])
+from brewmail.config import (
+    CHROMA_PATH, COLLECTION_NAME, DOCS_DIR, EMBEDDING_MODEL, GENERATION_MODEL,
+    MIN_SIMILARITY, RETRIEVAL_MIN_SIMILARITY, RETRIEVAL_TOP_K, require_api_key,
+)
 
-EMBEDDING_MODEL = "gemini-embedding-001"
-GENERATION_MODEL = "gemini-3.1-flash-lite"
-CHROMA_PATH = "./chroma_db"
-COLLECTION_NAME = "brewmail_docs"
-MIN_SIMILARITY = 0.6
+client = genai.Client(api_key=require_api_key())
 
 
 class RerankedResult(BaseModel):
@@ -113,7 +107,7 @@ def chunk_markdown(filepath: str) -> list[dict]:
     return chunks
 
 
-def load_all_docs(docs_dir: str = "docs") -> list[dict]:
+def load_all_docs(docs_dir: str = DOCS_DIR) -> list[dict]:
     all_chunks = []
     for md_file in sorted(Path(docs_dir).glob("*.md")):
         all_chunks.extend(chunk_markdown(str(md_file)))
@@ -255,7 +249,7 @@ def classify_doc_type(doc_title: str) -> str:
 
 def build_index():
     """Embed every chunk and store in Chroma. Idempotent — safe to re-run."""
-    chunks = load_all_docs("docs")
+    chunks = load_all_docs(DOCS_DIR)
     existing_ids = set(collection.get()["ids"])
 
     to_add = [c for c in chunks if c["id"] not in existing_ids]
@@ -344,9 +338,11 @@ Only refuse when the docs do not contain the information needed for the inferenc
 
 def answer(user_question: str, where: dict | None = None, use_hybrid=False, use_rerank=True) -> str:
     if use_hybrid:
-        candidates = hybrid_retrieve(user_question, top_k=10, where=where, min_similarity=0.4)
+        candidates = hybrid_retrieve(user_question, top_k=RETRIEVAL_TOP_K, where=where,
+                                     min_similarity=RETRIEVAL_MIN_SIMILARITY)
     else:
-        candidates = retrieve(user_question, top_k=10, where=where, min_similarity=0.4)
+        candidates = retrieve(user_question, top_k=RETRIEVAL_TOP_K, where=where,
+                              min_similarity=RETRIEVAL_MIN_SIMILARITY)
     if not candidates:
         return "I don't have information on that. Please contact support@brewmail.com."
 

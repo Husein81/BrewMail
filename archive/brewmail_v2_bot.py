@@ -13,7 +13,7 @@ MODEL = "gemini-3.1-flash-lite"
 # Fake "backend" — in a real system these would hit a database or API.
 # -----------------------------------------------------------------------------
 
-AUTHENTICATED_USER_EMAIL = "husseinnasrallah2002@gmail.com"
+AUTHENTICATED_USER_EMAIL = "test.customer@example.com"
 
 FAKE_ORDERS = {
     "12345": {
@@ -46,7 +46,7 @@ def get_order_status(order_id: str) -> dict:
 # NOT from the LLM. NOT from the user message. From trusted infrastructure.
 
 SUBSCRIPTIONS = {
-    "husseinnasrallah2002@gmail.com": {"status": "active", "owner": "husseinnasrallah2002@gmail.com"},
+    "test.customer@example.com": {"status": "active", "owner": "test.customer@example.com"},
     "ceo@brewmail.com": {"status": "active", "owner": "ceo@brewmail.com"},
 }
 

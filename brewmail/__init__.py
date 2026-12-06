@@ -1,0 +1,1 @@
+"""BrewMail AI support assistant."""

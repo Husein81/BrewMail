@@ -4,14 +4,15 @@ Run: python test_security.py
 """
 from datetime import date
 
-import agent
-from agent import (
+from brewmail import agent
+from brewmail.agent import (
     TOOL_FUNCTIONS, SUBSCRIPTIONS, AUTHENTICATED_USER_EMAIL, Session,
     handle_message, is_clear_yes, get_order_status, business_days_between,
     CANCELLED_REPLY,
 )
+from brewmail.config import OTHER_USER_EMAIL
 
-CEO = "ceo@brewmail.com"
+CEO = OTHER_USER_EMAIL
 cancel = TOOL_FUNCTIONS["cancel_subscription"]
 
 
@@ -89,7 +90,8 @@ def test_non_yes_clears_flag_and_does_not_cancel():
         handle_message(s, msg)
         assert own_status() == "active", msg
         assert s.pending_cancellation is False, msg
-        assert calls == [msg], msg
+        # the model sees the message prefixed with the abandon note, so it can't read it as a confirmation
+        assert calls == [agent.ABANDON_NOTE + msg], msg
         # and a later "yes" can no longer cancel: the flag was one-shot
         handle_message(s, "yes")
         assert own_status() == "active", msg

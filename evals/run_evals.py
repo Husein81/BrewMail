@@ -13,11 +13,10 @@ FLAGS = {
 }[MODE]
 
 # Make sure we can import your rag.py
-sys.path.insert(0, str(Path(__file__).parent.parent))
-from rag import hybrid_retrieve, retrieve, rerank, answer, GENERATION_MODEL, client
+from brewmail.rag import hybrid_retrieve, retrieve, rerank, answer, GENERATION_MODEL, client
 from google.genai import types
 from pydantic import BaseModel, Field
-from utils.throttled_generated_content import _throttled_generate_content, get_waited_s
+from brewmail.utils.throttled_generated_content import _throttled_generate_content, get_waited_s
 
 client.models.generate_content = _throttled_generate_content
 

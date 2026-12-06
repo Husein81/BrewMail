@@ -1,12 +1,6 @@
-# Created by venv; see https://docs.python.org/3/library/venv.html
-
-# --- Virtual environment files (this folder is also the venv) ---
-Include/
-Lib/
-Scripts/
-Share/
-share/
-pyvenv.cfg
+# --- Virtual environments ---
+.venv/
+venv/
 
 # --- Secrets ---
 .env
