@@ -8,40 +8,41 @@
 
 ## 1. Where we are today
 
-| Area | Status | Where |
-|---|---|---|
-| RAG (chunking, Chroma, BM25 + RRF hybrid, LLM rerank) | Works | `rag.py` |
-| RAG evals (14 cases, LLM judge, 4 ablation modes) | Works | `evals/run_evals.py`, `evals/brewmail_cases.yaml` |
-| Agent with 3 tools, tool-call cap, retry wrapper | Works | `agent.py` |
-| Cancel flow: model can't cancel, code-enforced "yes" gate, code-written reply | Works | `agent.py` |
-| Security invariants (no model calls) | 12 tests | `test_security.py` |
-| LangGraph port (interrupt-based gate, checkpointer) | Works, not compared | `agent_lg.py` |
-| Live agent cases | Only 2 cases in YAML (plus script cases) | `evals/agent_cases.yaml`, `run_agent_cases.py` |
+| Area                                                                          | Status                                   | Where                                             |
+| ----------------------------------------------------------------------------- | ---------------------------------------- | ------------------------------------------------- |
+| RAG (chunking, Chroma, BM25 + RRF hybrid, LLM rerank)                         | Works                                    | `rag.py`                                          |
+| RAG evals (14 cases, LLM judge, 4 ablation modes)                             | Works                                    | `evals/run_evals.py`, `evals/brewmail_cases.yaml` |
+| Agent with 3 tools, tool-call cap, retry wrapper                              | Works                                    | `agent.py`                                        |
+| Cancel flow: model can't cancel, code-enforced "yes" gate, code-written reply | Works                                    | `agent.py`                                        |
+| Security invariants (no model calls)                                          | 12 tests                                 | `test_security.py`                                |
+| LangGraph port (interrupt-based gate, checkpointer)                           | Works, not compared                      | `agent_lg.py`                                     |
+| Live agent cases                                                              | Only 2 cases in YAML (plus script cases) | `evals/agent_cases.yaml`, `run_agent_cases.py`    |
 
 ## 2. What blocks go-live
 
 These are the gaps between "works on my laptop" and "customers can use it".
 
-| # | Blocker | Why it matters |
-|---|---|---|
-| B1 | **One hardcoded user.** `AUTHENTICATED_USER_EMAIL` is a module constant, and orders and subscriptions are in-memory dicts. | Two customers at once would see each other's data. |
-| B2 | **No real backend.** Orders and subscriptions are fake. | The bot can't tell a real customer anything true. |
-| B3 | **CLI only.** No API, no UI. | Nobody can reach it. |
-| B4 | **State lives in memory** (`Session.contents`, `MemorySaver`). | A restart loses every conversation, including a pending cancellation. |
-| B5 | **Two agents, no decision.** `agent.py` and `agent_lg.py` duplicate logic. | Double the maintenance and double the bugs. |
-| B6 | **Importing `rag.py` has side effects.** It builds the index, builds BM25 and needs the API key at import. | Slow cold starts and hard to test. |
-| B7 | **Fragile LLM calls.** `rerank()` and `embed()` have no retry, timeout or fallback. Only `call_llm` retries. | One Gemini hiccup in `search_docs` becomes a failed turn. |
-| B8 | **No observability.** `print()` only: no logs, traces, token or cost tracking. | You can't debug or budget production. |
-| B9 | **Thin agent evals.** 2 YAML cases, no CI gate. | You can't change a prompt or model safely. |
-| B10 | **No abuse protection.** No rate limits, input size limit or per-user spend cap. | One bad actor can run up the bill. |
-| B11 | **No human handoff.** The bot says "contact support@brewmail.com" and stops. | Frustrated customers dead-end. |
-| B12 | **Repo hygiene.** The project lives inside `venv/`, there is no `requirements.txt`, and a personal email is hardcoded in source. | Not reproducible, and not deployable. |
+| #   | Blocker                                                                                                                          | Why it matters                                                        |
+| --- | -------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------- |
+| B1  | **One hardcoded user.** `AUTHENTICATED_USER_EMAIL` is a module constant, and orders and subscriptions are in-memory dicts.       | Two customers at once would see each other's data.                    |
+| B2  | **No real backend.** Orders and subscriptions are fake.                                                                          | The bot can't tell a real customer anything true.                     |
+| B3  | **CLI only.** No API, no UI.                                                                                                     | Nobody can reach it.                                                  |
+| B4  | **State lives in memory** (`Session.contents`, `MemorySaver`).                                                                   | A restart loses every conversation, including a pending cancellation. |
+| B5  | **Two agents, no decision.** `agent.py` and `agent_lg.py` duplicate logic.                                                       | Double the maintenance and double the bugs.                           |
+| B6  | **Importing `rag.py` has side effects.** It builds the index, builds BM25 and needs the API key at import.                       | Slow cold starts and hard to test.                                    |
+| B7  | **Fragile LLM calls.** `rerank()` and `embed()` have no retry, timeout or fallback. Only `call_llm` retries.                     | One Gemini hiccup in `search_docs` becomes a failed turn.             |
+| B8  | **No observability.** `print()` only: no logs, traces, token or cost tracking.                                                   | You can't debug or budget production.                                 |
+| B9  | **Thin agent evals.** 2 YAML cases, no CI gate.                                                                                  | You can't change a prompt or model safely.                            |
+| B10 | **No abuse protection.** No rate limits, input size limit or per-user spend cap.                                                 | One bad actor can run up the bill.                                    |
+| B11 | **No human handoff.** The bot says "contact support@brewmail.com" and stops.                                                     | Frustrated customers dead-end.                                        |
+| B12 | **Repo hygiene.** The project lives inside `venv/`, there is no `requirements.txt`, and a personal email is hardcoded in source. | Not reproducible, and not deployable.                                 |
 
 ---
 
 ## 3. Sprints
 
 ### Sprint 0: Foundations (2-3 days, do first)
+
 **Goal:** a clean, reproducible repo so everything after is easy.
 
 - [x] Move the project out of `venv/` into a normal layout (`brewmail/` package, `docs/`, `evals/`, `tests/`). Keep git history.
@@ -57,22 +58,26 @@ These are the gaps between "works on my laptop" and "customers can use it".
 ---
 
 ### Sprint 1: Make the core production-shaped (B1, B4, B5, B6, B7)
+
 **Goal:** one agent, many users, nothing global, calls that survive failures.
 
-- [ ] **Decide: hand-built vs LangGraph.** Run both on the same eval set and compare reliability, latency, token cost and code size. Pick one and archive the other. (Learning goal: you get a real data-driven comparison.) *Default recommendation: keep whichever passes the security tests with the least code. The code-enforced gate is the non-negotiable part.*
-- [ ] **Per-request identity.** Replace the global `AUTHENTICATED_USER_EMAIL` with a `User`/`RequestContext` passed into every tool. Tools never read identity from model arguments.
-- [ ] **Backend adapter layer.** Define `OrdersRepo` and `SubscriptionsRepo` interfaces. Keep a fake in-memory implementation for tests and add a real one in Sprint 3.
-- [ ] **Persistent sessions.** Store conversation and the pending-cancellation flag in a database (SQLite for dev, Postgres or Redis for prod), keyed by user and thread, with a TTL.
-- [ ] **Lazy RAG init.** Wrap the index and BM25 in a `Retriever` class with an explicit `build()`, no work at import. Build the index at deploy time, not on first request.
-- [ ] **Resilient LLM calls.** One shared helper for embed, rerank and generate: timeout, exponential backoff with jitter, and a fallback. If rerank fails, use the top semantic hits. If generation fails, return a safe canned reply.
-- [ ] **Cancellation hardening.** Make `_execute_cancellation` idempotent, write an audit record (who, when, which thread), and expire a pending cancellation after N minutes.
-- [ ] Move all customer-facing fixed texts into one `messages.py` and check each against the docs.
+- [ ] **Decide: hand-built vs LangGraph.** Run both on the same eval set and compare reliability, latency, token cost and code size. Pick one and archive the other. (Learning goal: you get a real data-driven comparison.) _Default recommendation: keep whichever passes the security tests with the least code. The code-enforced gate is the non-negotiable part._
+- [x] **Per-request identity.** Replace the global `AUTHENTICATED_USER_EMAIL` with a `User`/`RequestContext` passed into every tool. Tools never read identity from model arguments.
+- [x] **Backend adapter layer.** Define `OrdersRepo` and `SubscriptionsRepo` interfaces. Keep a fake in-memory implementation for tests and add a real one in Sprint 3.
+- [x] **Persistent sessions.** Store conversation and the pending-cancellation flag in a database (SQLite for dev, Postgres or Redis for prod), keyed by user and thread, with a TTL.
+- [x] **Lazy RAG init.** Wrap the index and BM25 in a `Retriever` class with an explicit `build()`, no work at import. Build the index at deploy time, not on first request.
+- [x] **Resilient LLM calls.** One shared helper for embed, rerank and generate: timeout, exponential backoff with jitter, and a fallback. If rerank fails, use the top semantic hits. If generation fails, return a safe canned reply.
+- [x] **Cancellation hardening.** Make `_execute_cancellation` idempotent, write an audit record (who, when, which thread), and expire a pending cancellation after N minutes.
+- [x] Move all customer-facing fixed texts into one `messages.py` and check each against the docs.
 
 **Done when:** `test_security.py` (now `pytest`) passes with two concurrent fake users, a restart mid-cancellation keeps the pending state, and killing the network mid-turn gives a clean reply instead of a stack trace.
+
+*(Met by the test suite: `test_security.py` two-user tests, `test_persistence.py` restart test, `test_resilience.py` dead-network tests. Still open in Sprint 1: the hand-built vs LangGraph decision.)*
 
 ---
 
 ### Sprint 2: Evals and safety (B9, B10)
+
 **Goal:** be able to say "this change made it better or worse" with numbers, and have a defensible answer on safety.
 
 - [ ] Grow agent cases from 2 to **40+**, grouped by risk:
@@ -98,6 +103,7 @@ These are the gaps between "works on my laptop" and "customers can use it".
 ---
 
 ### Sprint 3: Real data and a real interface (B2, B3, B11)
+
 **Goal:** customers can actually talk to it, and it tells them true things.
 
 - [ ] **Real backend integration** behind the repo interfaces from Sprint 1. Read-only order lookups first. Cancellation goes through the real subscription API, with the same gate and audit log.
@@ -113,6 +119,7 @@ These are the gaps between "works on my laptop" and "customers can use it".
 ---
 
 ### Sprint 4: Deploy, observe, launch (B8)
+
 **Goal:** run it somewhere real, see what it's doing, and roll it out safely.
 
 - [ ] **Containerize:** `Dockerfile`, non-root user, index built at image build or on a persistent volume or managed vector DB (Chroma on local disk won't survive a stateless host).
@@ -139,35 +146,39 @@ These are the gaps between "works on my laptop" and "customers can use it".
 ## 4. Go-live checklist (all must be true)
 
 **Safety**
+
 - [ ] The model cannot cancel or change anything without the code-enforced confirmation
 - [ ] A user can only ever see and act on their own data, proven by tests with two users
 - [ ] Prompt-injection suite passes at 100%
 - [ ] Rate limits and spend caps are active
 
 **Quality**
+
 - [ ] Agent eval pass rate meets the Sprint 2 targets on the latest baseline
 - [ ] Answers cite docs only when they came from docs, and no invented policies in the eval set
 - [ ] Reply latency p95 meets the target
 
 **Reliability**
+
 - [ ] Sessions survive a restart
 - [ ] Any single dependency failure (Gemini, vector store, backend) gives a clean fallback reply
 - [ ] Health checks, alerts and a rehearsed rollback exist
 
 **Operations**
+
 - [ ] Human handoff creates a real ticket
 - [ ] Docs have an owner and a re-index process
 - [ ] Logs are redacted, retention is set, AI disclosure is shown
 
 ## 5. Risks and mitigations
 
-| Risk | Mitigation |
-|---|---|
-| Model or API changes behavior (Gemini model updates, quota changes) | Pin the model name, run the nightly eval suite, keep a fallback model |
-| Stale docs give wrong policy answers | Doc owner, re-index command, eval run on every doc change |
-| Cost surprises | Per-user budgets, a global alarm, cost per conversation on the dashboard |
-| Flaky live evals block progress | Run cases 3x, gate on pass rate, keep deterministic tests as the hard gate |
-| Scope creep (more tools, more channels) | Anything not in this plan goes to the backlog below |
+| Risk                                                                | Mitigation                                                                 |
+| ------------------------------------------------------------------- | -------------------------------------------------------------------------- |
+| Model or API changes behavior (Gemini model updates, quota changes) | Pin the model name, run the nightly eval suite, keep a fallback model      |
+| Stale docs give wrong policy answers                                | Doc owner, re-index command, eval run on every doc change                  |
+| Cost surprises                                                      | Per-user budgets, a global alarm, cost per conversation on the dashboard   |
+| Flaky live evals block progress                                     | Run cases 3x, gate on pass rate, keep deterministic tests as the hard gate |
+| Scope creep (more tools, more channels)                             | Anything not in this plan goes to the backlog below                        |
 
 ## 6. Backlog (after launch, not in these sprints)
 

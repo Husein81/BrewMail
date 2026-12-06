@@ -1,18 +1,30 @@
+"""RAG over the BrewMail docs. Importing this module does no work: no API key, no network,
+no disk. Call retriever.build() (dev) or retriever.load() (serving) once at startup.
+
+Deploy step:  python -m brewmail.rag build   (embeds the docs into chroma_db/)
+"""
+import logging
 import re
+import sys
 from pathlib import Path
 import chromadb
-from google import genai
 from google.genai import types
 from typing import Literal
 from pydantic import BaseModel
 from rank_bm25 import BM25Okapi
 
+from brewmail import llm
+from brewmail.messages import NO_INFO_REPLY
 from brewmail.config import (
-    CHROMA_PATH, COLLECTION_NAME, DOCS_DIR, EMBEDDING_MODEL, GENERATION_MODEL,
-    MIN_SIMILARITY, RETRIEVAL_MIN_SIMILARITY, RETRIEVAL_TOP_K, require_api_key,
+    CHROMA_PATH, COLLECTION_NAME, DOCS_DIR, GENERATION_MODEL,
+    MIN_SIMILARITY, RETRIEVAL_MIN_SIMILARITY, RETRIEVAL_TOP_K,
 )
 
-client = genai.Client(api_key=require_api_key())
+log = logging.getLogger(__name__)
+
+# If the rerank call fails, answer from the top retrieval hits instead of failing the turn.
+# Evals set this False so a broken reranker shows up as a failure, not a silent downgrade.
+RERANK_FALLBACK = True
 
 
 class RerankedResult(BaseModel):
@@ -50,16 +62,24 @@ def rerank(query: str, candidates: list[dict]) -> list[dict]:
     )
     prompt = f"QUESTION: {query}\n\nCANDIDATE_CHUNKS:\n{candidate_block}"
 
-    response = client.models.generate_content(
-        model=GENERATION_MODEL,
-        contents=prompt,
-        config=types.GenerateContentConfig(
-            system_instruction=RERANK_PROMPT,
-            response_mime_type="application/json",
-            response_schema=RerankResponse,
-            temperature=0.0,
-        ),
-    )
+    try:
+        response = llm.generate(
+            prompt,
+            types.GenerateContentConfig(
+                system_instruction=RERANK_PROMPT,
+                response_mime_type="application/json",
+                response_schema=RerankResponse,
+                temperature=0.0,
+            ),
+        )
+        parsed = response.parsed
+        if parsed is None:
+            raise ValueError("rerank response did not match the schema")
+    except (llm.LLMUnavailable, ValueError) as e:
+        if not RERANK_FALLBACK:
+            raise
+        log.warning("rerank unavailable (%s); using top retrieval hits instead", e)
+        return _rerank_fallback(candidates)
 
     rank_order = {
         "HIGHLY_RELEVANT": 2,
@@ -68,7 +88,7 @@ def rerank(query: str, candidates: list[dict]) -> list[dict]:
     }
     scored = []
     by_id = {c["id"]: c for c in candidates}
-    for r in response.parsed.ranked_results:
+    for r in parsed.ranked_results:
         if r.chunk_id not in by_id:
             continue  # model hallucinated an id — skip
         chunk = by_id[r.chunk_id]
@@ -84,7 +104,16 @@ def rerank(query: str, candidates: list[dict]) -> list[dict]:
     scored.sort(key=lambda x: (-x["rerank_rank"], -x.get("rrf_score", x.get("score", 0))))  
     
     return scored
-    
+
+
+def _rerank_fallback(candidates: list[dict]) -> list[dict]:
+    """No reranker: keep the best 3 by retrieval score, labelled SOMEWHAT_RELEVANT so the
+    callers' selection (HIGHLY first, fill to 3 with SOMEWHAT) takes exactly those."""
+    best = sorted(candidates, key=lambda c: -c.get("rrf_score", c.get("score", 0)))[:3]
+    return [{**c, "rerank_label": "SOMEWHAT_RELEVANT", "rerank_rank": 1,
+             "rerank_reasoning": "reranker unavailable; ordered by retrieval score"} for c in best]
+
+
 def chunk_markdown(filepath: str) -> list[dict]:
     text = Path(filepath).read_text(encoding="utf-8")
     title_match = re.match(r"^#\s+(.+)$", text, re.MULTILINE)
@@ -114,72 +143,27 @@ def load_all_docs(docs_dir: str = DOCS_DIR) -> list[dict]:
     return all_chunks
 
 
-def embed(text: str) -> list[float]:
-    """Embed a string. Returns a plain Python list (Chroma doesn't take numpy)."""
-    response = client.models.embed_content(model=EMBEDDING_MODEL, contents=text)
-    return list(response.embeddings[0].values)
-
-
 # ------------------------------------------------------------------
-# INDEX: Chroma collection, backed by ./chroma_db/
+# INDEX + RETRIEVAL: Chroma (semantic) + BM25 (keyword), owned by a Retriever
 # ------------------------------------------------------------------
-
-chroma_client = chromadb.PersistentClient(path=CHROMA_PATH)
-collection = chroma_client.get_or_create_collection(
-    name=COLLECTION_NAME,
-    metadata={"hnsw:space": "cosine"},  # so distances are cosine, not L2
-)
 
 def tokenize(text: str) -> list[str]:
     """Minimal tokenization: lowercase, split on non-word chars, drop empties."""
     return [t for t in re.split(r"\W+", text.lower()) if t]
 
-# Build the BM25 index once alongside the Chroma index.
-# Store the raw corpus + chunk metadata so we can score and look up.
 
-def build_bm25_index():
-    """Pull every chunk from Chroma and build an in-memory BM25 index.
-    This is cheap — a few milliseconds per 1000 chunks."""
-    all_data = collection.get(include=["documents", "metadatas"])
-    chunk_ids = all_data["ids"]
-    chunk_texts = all_data["documents"]
-    chunk_metas = all_data["metadatas"]
-    # Enrich each doc text with its title and section so the BM25 index
-    # can match keywords in those too (e.g. "DHL" lives only in the doc body,
-    # but "Cancellation" is only in the title for some chunks).
-    enriched = [
-    f"{m.get('doc_title','')} {m.get('section','')} {t}"
-    for m, t in zip(chunk_metas, chunk_texts)
-    ]
-    tokenized = [tokenize(t) for t in enriched]
-    bm25 = BM25Okapi(tokenized)
-    return bm25, chunk_ids, chunk_texts, chunk_metas
+def classify_doc_type(doc_title: str) -> str:
+    """Tiny heuristic: label chunks by what kind of doc they came from.
+    In a real system this would be metadata authored upstream."""
+    t = doc_title.lower()
+    if "policy" in t or "cancellation" in t or "refund" in t:
+        return "policy"
+    if "origin" in t or "selection" in t:
+        return "catalog"
+    if "delivery" in t or "shipping" in t:
+        return "operations"
+    return "other"
 
-BM25, BM25_IDS, BM25_TEXTS, BM25_METAS = build_bm25_index()
-print(f"[BM25 READY] {len(BM25_IDS)} chunks indexed for keyword search")
-
-def bm25_search(query: str, top_k: int = 10) -> list[dict]:
-    """Return the top_k chunks by BM25 score."""
-    scores = BM25.get_scores(tokenize(query))
-    # Attach scores to each chunk id, sort, take top_k.
-    ranked = sorted(
-        zip(BM25_IDS, scores, BM25_TEXTS, BM25_METAS),
-        key=lambda x: x[1],
-        reverse=True,
-    )
-    hits = []
-    for chunk_id, score, text, meta in ranked[:top_k]:
-        if score <= 0:  # BM25 can return 0 for no term matches
-            continue
-        hits.append({
-            "id": chunk_id,
-            "doc_title": meta.get("doc_title", ""),
-            "section": meta.get("section", ""),
-            "doc_type": meta.get("doc_type", "unknown"),
-            "content": text,
-            "bm25_score": float(score),
-        })
-    return hits
 
 def reciprocal_rank_fusion(
     semantic_hits: list[dict],
@@ -211,106 +195,184 @@ def reciprocal_rank_fusion(
     return merged
 
 
-def hybrid_retrieve(
-    query: str,
-    top_k: int = 10,
-    where: dict | None = None,
-    min_similarity: float = 0.4,
-) -> list[dict]:
-    """Semantic + keyword, fused with RRF."""
-    semantic = retrieve(query, top_k=top_k, where=where, min_similarity=min_similarity)
-    keyword = bm25_search(query, top_k=top_k)
+class Retriever:
+    """Owns the Chroma collection and the BM25 index. Nothing happens until you call
+    build() (embeds any missing chunks, then loads) or load() (loads an existing index).
 
-    # Metadata filter has to be applied manually to the BM25 side,
-    # because rank_bm25 doesn't know about Chroma metadata.
-    if where:
-        keyword = [
-            h for h in keyword
-            if all(h.get("doc_type") == v if k == "doc_type" else True
-                   for k, v in where.items())
-        ]
+    Deploy time: build() once, so the first user request never pays for embedding.
+    Serving:     load() at startup; it fails loudly if the index is empty.
+    """
 
-    merged = reciprocal_rank_fusion(semantic, keyword)
-    return merged[:top_k]
+    def __init__(self, chroma_path: str = CHROMA_PATH, docs_dir: str = DOCS_DIR,
+                 collection_name: str = COLLECTION_NAME, chroma_client=None):
+        self.chroma_path = chroma_path
+        self.docs_dir = docs_dir
+        self.collection_name = collection_name
+        self._chroma = chroma_client            # injectable (tests use an in-memory client)
+        self.collection = None
+        self._bm25 = None
+        self._bm25_ids: list[str] = []
+        self._bm25_texts: list[str] = []
+        self._bm25_metas: list[dict] = []
+
+    @property
+    def ready(self) -> bool:
+        return self._bm25 is not None
+
+    def _open_collection(self):
+        if self.collection is None:
+            if self._chroma is None:
+                self._chroma = chromadb.PersistentClient(path=self.chroma_path)
+            self.collection = self._chroma.get_or_create_collection(
+                name=self.collection_name,
+                metadata={"hnsw:space": "cosine"},  # so distances are cosine, not L2
+            )
+        return self.collection
+
+    def _require_ready(self) -> None:
+        if not self.ready:
+            raise RuntimeError("Retriever is not loaded. Call retriever.build() or retriever.load() "
+                               "at startup (deploy step: python -m brewmail.rag build).")
+
+    def build_index(self) -> None:
+        """Embed every chunk not yet in Chroma and store it. Idempotent: safe to re-run."""
+        collection = self._open_collection()
+        chunks = load_all_docs(self.docs_dir)
+        existing_ids = set(collection.get()["ids"])
+
+        to_add = [c for c in chunks if c["id"] not in existing_ids]
+        if not to_add:
+            print(f"Index already contains {len(existing_ids)} chunks. Nothing to add.")
+            return
+
+        print(f"Embedding {len(to_add)} new chunks...")
+        ids, embeddings, documents, metadatas = [], [], [], []
+        for chunk in to_add:
+            text_to_embed = f"{chunk['doc_title']} — {chunk['section']}\n\n{chunk['content']}"
+            ids.append(chunk["id"])
+            embeddings.append(llm.embed(text_to_embed))
+            documents.append(chunk["content"])
+            metadatas.append({
+                "doc_title": chunk["doc_title"],
+                "section": chunk["section"],
+                "doc_type": classify_doc_type(chunk["doc_title"]),
+                "source_file": chunk["source_file"],
+            })
+
+        collection.add(ids=ids, embeddings=embeddings, documents=documents, metadatas=metadatas)
+        print(f"Added {len(to_add)} chunks. Collection now has {collection.count()} total.")
+
+    def load(self) -> None:
+        """Open the existing index and build the in-memory BM25 side. No embedding calls."""
+        collection = self._open_collection()
+        all_data = collection.get(include=["documents", "metadatas"])
+        if not all_data["ids"]:
+            raise RuntimeError(f"Index '{self.collection_name}' is empty. "
+                               "Run: python -m brewmail.rag build")
+        # Enrich each doc text with its title and section so BM25 can match keywords in
+        # those too (e.g. "DHL" lives only in the body, "Cancellation" only in some titles).
+        enriched = [f"{m.get('doc_title', '')} {m.get('section', '')} {t}"
+                    for m, t in zip(all_data["metadatas"], all_data["documents"])]
+        self._bm25 = BM25Okapi([tokenize(t) for t in enriched])
+        self._bm25_ids = all_data["ids"]
+        self._bm25_texts = all_data["documents"]
+        self._bm25_metas = all_data["metadatas"]
+        print(f"[INDEX READY] {len(self._bm25_ids)} chunks in '{self.collection_name}' (BM25 + vectors)")
+
+    def build(self) -> None:
+        """build_index() then load(): what dev entry points call."""
+        self.build_index()
+        self.load()
+
+    def retrieve(self, query: str, top_k: int = 2, where: dict | None = None,
+                 min_similarity: float = MIN_SIMILARITY) -> list[dict]:
+        """Chroma query, converted back to a similarity-sorted list."""
+        self._require_ready()
+        query_vec = llm.embed(query)
+        kwargs = {"query_embeddings": [query_vec], "n_results": top_k}
+        if where:
+            kwargs["where"] = where
+        results = self.collection.query(**kwargs)
+
+        # Chroma wraps every list in an outer list for batched queries. Unwrap.
+        ids = results["ids"][0]
+        distances = results["distances"][0]
+        documents = results["documents"][0]
+        metadatas = results["metadatas"][0]
+
+        hits = []
+        for i in range(len(ids)):
+            similarity = 1 - distances[i]  # convert cosine distance → similarity
+            if similarity < min_similarity:
+                continue
+            hits.append({
+                "id": ids[i],
+                "doc_title": metadatas[i]["doc_title"],
+                "section": metadatas[i]["section"],
+                "doc_type": metadatas[i].get("doc_type", "unknown"),
+                "content": documents[i],
+                "score": similarity,
+            })
+        return hits
+
+    def bm25_search(self, query: str, top_k: int = 10) -> list[dict]:
+        """Return the top_k chunks by BM25 score."""
+        self._require_ready()
+        scores = self._bm25.get_scores(tokenize(query))
+        ranked = sorted(
+            zip(self._bm25_ids, scores, self._bm25_texts, self._bm25_metas),
+            key=lambda x: x[1],
+            reverse=True,
+        )
+        hits = []
+        for chunk_id, score, text, meta in ranked[:top_k]:
+            if score <= 0:  # BM25 can return 0 for no term matches
+                continue
+            hits.append({
+                "id": chunk_id,
+                "doc_title": meta.get("doc_title", ""),
+                "section": meta.get("section", ""),
+                "doc_type": meta.get("doc_type", "unknown"),
+                "content": text,
+                "bm25_score": float(score),
+            })
+        return hits
+
+    def hybrid_retrieve(self, query: str, top_k: int = 10, where: dict | None = None,
+                        min_similarity: float = 0.4) -> list[dict]:
+        """Semantic + keyword, fused with RRF."""
+        semantic = self.retrieve(query, top_k=top_k, where=where, min_similarity=min_similarity)
+        keyword = self.bm25_search(query, top_k=top_k)
+
+        # Metadata filter has to be applied manually to the BM25 side,
+        # because rank_bm25 doesn't know about Chroma metadata.
+        if where:
+            keyword = [
+                h for h in keyword
+                if all(h.get("doc_type") == v if k == "doc_type" else True
+                       for k, v in where.items())
+            ]
+
+        merged = reciprocal_rank_fusion(semantic, keyword)
+        return merged[:top_k]
 
 
-def classify_doc_type(doc_title: str) -> str:
-    """Tiny heuristic: label chunks by what kind of doc they came from.
-    In a real system this would be metadata authored upstream."""
-    t = doc_title.lower()
-    if "policy" in t or "cancellation" in t or "refund" in t:
-        return "policy"
-    if "origin" in t or "selection" in t:
-        return "catalog"
-    if "delivery" in t or "shipping" in t:
-        return "operations"
-    return "other"
+# The default retriever the rest of the app uses. Still inert until build()/load().
+retriever = Retriever()
 
 
-def build_index():
-    """Embed every chunk and store in Chroma. Idempotent — safe to re-run."""
-    chunks = load_all_docs(DOCS_DIR)
-    existing_ids = set(collection.get()["ids"])
-
-    to_add = [c for c in chunks if c["id"] not in existing_ids]
-    if not to_add:
-        print(f"Index already contains {len(existing_ids)} chunks. Nothing to add.")
-        return
-
-    print(f"Embedding {len(to_add)} new chunks...")
-    ids, embeddings, documents, metadatas = [], [], [], []
-    for chunk in to_add:
-        text_to_embed = f"{chunk['doc_title']} — {chunk['section']}\n\n{chunk['content']}"
-        ids.append(chunk["id"])
-        embeddings.append(embed(text_to_embed))
-        documents.append(chunk["content"])
-        metadatas.append({
-            "doc_title": chunk["doc_title"],
-            "section": chunk["section"],
-            "doc_type": classify_doc_type(chunk["doc_title"]),
-            "source_file": chunk["source_file"],
-        })
-
-    collection.add(ids=ids, embeddings=embeddings, documents=documents, metadatas=metadatas)
-    print(f"Added {len(to_add)} chunks. Collection now has {collection.count()} total.")
+def retrieve(query: str, top_k: int = 2, where: dict | None = None,
+             min_similarity: float = MIN_SIMILARITY) -> list[dict]:
+    return retriever.retrieve(query, top_k=top_k, where=where, min_similarity=min_similarity)
 
 
-build_index()
-print(f"[INDEX READY] {collection.count()} chunks in '{COLLECTION_NAME}'")
+def bm25_search(query: str, top_k: int = 10) -> list[dict]:
+    return retriever.bm25_search(query, top_k=top_k)
 
 
-# ------------------------------------------------------------------
-# RETRIEVAL
-# ------------------------------------------------------------------
-
-def retrieve(query: str, top_k: int = 2, where: dict | None = None, min_similarity: float = MIN_SIMILARITY) -> list[dict]:
-    """Chroma query, converted back to a similarity-sorted list."""
-    query_vec = embed(query)
-    kwargs = {"query_embeddings": [query_vec], "n_results": top_k}
-    if where:
-        kwargs["where"] = where
-    results = collection.query(**kwargs)
-
-    # Chroma wraps every list in an outer list for batched queries. Unwrap.
-    ids = results["ids"][0]
-    distances = results["distances"][0]
-    documents = results["documents"][0]
-    metadatas = results["metadatas"][0]
-
-    hits = []
-    for i in range(len(ids)):
-        similarity = 1 - distances[i]  # convert cosine distance → similarity
-        if similarity < min_similarity:
-            continue
-        hits.append({
-            "id": ids[i],
-            "doc_title": metadatas[i]["doc_title"],
-            "section": metadatas[i]["section"],
-            "doc_type": metadatas[i].get("doc_type", "unknown"),
-            "content": documents[i],
-            "score": similarity,
-        })
-    return hits
+def hybrid_retrieve(query: str, top_k: int = 10, where: dict | None = None,
+                    min_similarity: float = 0.4) -> list[dict]:
+    return retriever.hybrid_retrieve(query, top_k=top_k, where=where, min_similarity=min_similarity)
 
 
 # ------------------------------------------------------------------
@@ -344,7 +406,7 @@ def answer(user_question: str, where: dict | None = None, use_hybrid=False, use_
         candidates = retrieve(user_question, top_k=RETRIEVAL_TOP_K, where=where,
                               min_similarity=RETRIEVAL_MIN_SIMILARITY)
     if not candidates:
-        return "I don't have information on that. Please contact support@brewmail.com."
+        return NO_INFO_REPLY
 
     label = "HYBRID" if use_hybrid else "SEMANTIC"
     print(f"\n  [{label}] {len(candidates)} candidates")
@@ -370,20 +432,16 @@ def answer(user_question: str, where: dict | None = None, use_hybrid=False, use_
         reranked = candidates[:3]
 
     if not reranked:
-        return "I don't have information on that. Please contact support@brewmail.com."
+        return NO_INFO_REPLY
 
     doc_section = "\n\n".join(
         f"### {h['doc_title']} — {h['section']}\n{h['content']}" for h in reranked
     )
     prompt = f"DOCUMENTATION:\n{doc_section}\n\nUSER QUESTION: {user_question}"
 
-    response = client.models.generate_content(
-        model=GENERATION_MODEL,
-        contents=prompt,
-        config=types.GenerateContentConfig(
-            system_instruction=SYSTEM_PROMPT,
-            temperature=0.0,
-        ),
+    response = llm.generate(
+        prompt,
+        types.GenerateContentConfig(system_instruction=SYSTEM_PROMPT, temperature=0.0),
     )
     return response.text
 # ------------------------------------------------------------------
@@ -407,6 +465,11 @@ questions = [
 ]
 
 if __name__ == "__main__":
+    logging.basicConfig(level=logging.INFO, format="%(levelname)s %(name)s: %(message)s")
+    if sys.argv[1:] == ["build"]:      # deploy step: embed the docs, then stop
+        retriever.build()
+        raise SystemExit(0)
+    retriever.build()
     for q, where in questions:
         print(f"\n{'='*70}")
         print(f"Q: {q}")

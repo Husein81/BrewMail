@@ -20,9 +20,12 @@ from langgraph.types import Command, interrupt
 
 from brewmail import agent as hb  # the hand-built agent: reuse its backend, rules and fixed texts
 from brewmail.config import require_api_key
+from brewmail.repos import make_test_context
 
-CONFIRM_PROMPT = "To cancel your subscription, reply 'yes'. Anything else will leave it active."
-NOT_CANCELLED_REPLY = "Okay, your subscription is still active."
+# One fixture user for this prototype. The comparison/port is not multi-user (Sprint 1 decision pending).
+CTX = make_test_context()
+
+from brewmail.messages import CANCEL_FAILED_REPLY, CONFIRM_PROMPT, NOT_CANCELLED_REPLY
 
 # -----------------------------------------------------------------------------
 # Tools (thin wrappers: the logic and the authorization stay in agent.py)
@@ -32,13 +35,13 @@ NOT_CANCELLED_REPLY = "Okay, your subscription is still active."
 def search_docs(query: str) -> dict:
     """Search the BrewMail documentation (pause, cancellation, refund and delivery
     policies, coffee origins). Returns passages as text. Use it for any policy question."""
-    return hb.search_docs(None, query)
+    return hb.search_docs(CTX, None, query)
 
 
 @tool
 def get_order_status(order_id: str) -> dict:
     """Look up one of the signed-in customer's orders by order ID (usually 5 digits)."""
-    return hb.get_order_status(None, order_id)
+    return hb.get_order_status(CTX, None, order_id)
 
 
 @tool
@@ -46,14 +49,14 @@ def cancel_subscription(email: str | None = None) -> dict:
     """Cancel the signed-in customer's subscription. The customer is asked to confirm
     first. Only call when the customer clearly instructs you to cancel."""
     # Everything ABOVE interrupt() runs again on resume, so it must have no side effects.
-    if email is not None and email.strip().lower() != hb.AUTHENTICATED_USER_EMAIL.lower():
+    if email is not None and email.strip().lower() != CTX.user.email.lower():
         return {"outcome": "unauthorized"}
 
     reply = interrupt({"prompt": CONFIRM_PROMPT})   # pauses the graph; resume value lands here
 
     # The user's raw reply goes to code, never to the model.
     if hb.is_clear_yes(str(reply)):
-        result = hb._execute_cancellation()
+        result = hb._execute_cancellation(CTX, hb.Session())
         return {"outcome": "cancelled" if result.get("success") else "failed"}
     return {"outcome": "not_cancelled"}
 
@@ -95,7 +98,7 @@ def fixed_reply(state: MessagesState):
         "cancelled": hb.CANCELLED_REPLY,
         "not_cancelled": NOT_CANCELLED_REPLY,
         "unauthorized": "You can only cancel the subscription of the signed-in account.",
-    }.get(outcome, "I couldn't cancel the subscription, please contact support.")
+    }.get(outcome, CANCEL_FAILED_REPLY)
     return {"messages": [AIMessage(text)]}
 
 # -----------------------------------------------------------------------------
@@ -139,6 +142,8 @@ def handle_message(thread_id: str, user_input: str) -> tuple[str, list[dict]]:
 
 
 if __name__ == "__main__":
+    from brewmail.rag import retriever
+    retriever.build()  # explicit startup step; importing rag does nothing
     thread = str(uuid.uuid4())
     print("BrewMail LangGraph agent: type 'exit' to quit.\n")
     while True:

@@ -9,6 +9,7 @@ venv/
 
 # --- Local vector store ---
 chroma_db/
+data/
 
 # --- Python ---
 __pycache__/

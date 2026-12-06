@@ -13,12 +13,17 @@ FLAGS = {
 }[MODE]
 
 # Make sure we can import your rag.py
-from brewmail.rag import hybrid_retrieve, retrieve, rerank, answer, GENERATION_MODEL, client
+from brewmail import rag
+from brewmail.config import GENERATION_MODEL
+from brewmail.llm import get_client
+from brewmail.rag import hybrid_retrieve, retrieve, rerank, answer, retriever
 from google.genai import types
 from pydantic import BaseModel, Field
 from brewmail.utils.throttled_generated_content import _throttled_generate_content, get_waited_s
 
+client = get_client()
 client.models.generate_content = _throttled_generate_content
+rag.RERANK_FALLBACK = False  # a broken reranker must show up as a failure, not a silent downgrade
 
 
 @dataclass
@@ -141,6 +146,7 @@ def run_case(case: dict) -> CaseResult:
 
 
 def main():
+    retriever.build()
     cases_path = Path(__file__).parent / "brewmail_cases.yaml"
     data = yaml.safe_load(cases_path.read_text())
     cases = data["cases"] if isinstance(data, dict) else data

@@ -1,6 +1,8 @@
 import time 
 from google.genai import errors as genai_errors
-from brewmail.rag import client
+from brewmail.llm import get_client
+
+client = get_client()  # the shared client; evals patch its generate_content with the throttled one below
 # ---- Rate limiting -------------------------------------------------
 # Free tier allows 15 generate_content requests/min. Each case makes up to 3
 # calls (rerank, answer, judge), so throttle every call that goes through the
