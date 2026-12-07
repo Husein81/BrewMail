@@ -4,9 +4,11 @@ Every model call (generate, embed) goes through call_with_retry(), so a flaky ne
 a rate limit costs a short delay instead of a crash. When retries run out it raises
 LLMUnavailable; callers decide the fallback (rerank -> top semantic hits, agent -> canned reply).
 """
+import contextvars
 import logging
 import random
 import time
+from dataclasses import dataclass
 from typing import Callable, TypeVar
 
 import httpx
@@ -22,6 +24,17 @@ log = logging.getLogger(__name__)
 T = TypeVar("T")
 
 _client: genai.Client | None = None
+
+
+@dataclass
+class UsageMeter:
+    """Counts model tokens for one customer turn. chat() sets it; generate() adds to it."""
+    tokens: int = 0
+
+
+# Embedding calls report no token counts, so only generate_content is metered
+# (embeddings are a tiny fraction of the cost).
+current_meter: contextvars.ContextVar[UsageMeter | None] = contextvars.ContextVar("current_meter", default=None)
 
 
 class LLMUnavailable(Exception):
@@ -85,11 +98,15 @@ def call_with_retry(fn: Callable[[], T], *, what: str = "LLM call") -> T:
 
 
 def generate(contents, config: types.GenerateContentConfig, model: str = GENERATION_MODEL):
-    """generate_content with retries."""
-    return call_with_retry(
+    """generate_content with retries. Tokens are added to the current UsageMeter, if any."""
+    response = call_with_retry(
         lambda: get_client().models.generate_content(model=model, contents=contents, config=config),
         what="generate_content",
     )
+    meter = current_meter.get()
+    if meter is not None:
+        meter.tokens += getattr(getattr(response, "usage_metadata", None), "total_token_count", 0) or 0
+    return response
 
 
 def embed(text: str) -> list[float]:

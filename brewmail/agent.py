@@ -12,6 +12,8 @@ from brewmail.config import (
     GENERATION_MODEL, MAX_TOOL_CALLS_PER_TURN, RETRIEVAL_MIN_SIMILARITY, RETRIEVAL_TOP_K,
 )
 from brewmail.config import PENDING_CANCEL_TTL_S
+from brewmail.guardrails import Guardrails
+from brewmail.pii import setup_logging
 from brewmail.messages import (  # noqa: F401  (re-exported: tests and agent_lg use agent.X)
     BUSY_REPLY, CANCEL_EXPIRED_REPLY, CANCEL_FAILED_REPLY, CANCELLED_REPLY, CAP_REPLY,
     CONFIRM_PROMPT, UNAVAILABLE_REPLY,
@@ -249,7 +251,7 @@ def run_turn(ctx: RequestContext, session: Session, user_input: str) -> tuple[st
             # Case 1: model wants tool(s). Gemini may return several in one response.
             if fcs:
                 if calls_made + len(fcs) > MAX_TOOL_CALLS_PER_TURN:
-                    print(f"  [CAP] tool-call limit ({MAX_TOOL_CALLS_PER_TURN}) reached")
+                    log.warning("tool-call limit (%d) reached", MAX_TOOL_CALLS_PER_TURN)
                     # Don't keep the unanswered function_call in history (API requires a response).
                     session.contents.append({"role": "model", "parts": [{"text": CAP_REPLY}]})
                     return CAP_REPLY, tool_calls
@@ -263,7 +265,10 @@ def run_turn(ctx: RequestContext, session: Session, user_input: str) -> tuple[st
                     args = dict(fc.args or {})
                     result = dispatch_tool(ctx, session, fc.name, args)
                     tool_calls.append({"n": calls_made, "tool": fc.name, "args": args, "result": result})
-                    print(f"  [TOOL CALL {calls_made}/{MAX_TOOL_CALLS_PER_TURN}] {fc.name}({args}) -> {_preview(result)}")
+                    # Policy (PRIVACY.md): INFO says what happened, never customer-supplied values.
+                    log.info("tool call %d/%d %s ok=%s", calls_made, MAX_TOOL_CALLS_PER_TURN, fc.name,
+                             "error" not in result)
+                    log.debug("tool call detail: %s(%s) -> %s", fc.name, args, _preview(result))
                     response_parts.append({"function_response": {"name": fc.name, "response": result}})
 
                 session.contents.append({"role": "user", "parts": response_parts})
@@ -310,7 +315,7 @@ def handle_message(ctx: RequestContext, session: Session, user_input: str) -> tu
         expired = not session.pending_since or age > PENDING_CANCEL_TTL_S
         session.disarm()
         if expired:
-            print("  [GATE] pending cancellation expired: not executing")
+            log.info("gate: pending cancellation expired, not executing")
             _audit(ctx, session, "cancel_expired", "expired")
             if is_clear_yes(user_input):
                 # The customer thinks they're confirming. Say it expired; don't act.
@@ -319,7 +324,7 @@ def handle_message(ctx: RequestContext, session: Session, user_input: str) -> tu
                 return CANCEL_EXPIRED_REPLY, []
             model_input = ABANDON_NOTE + user_input
         elif is_clear_yes(user_input):
-            print("  [GATE] pending_cancellation + clear 'yes' -> executing cancellation in code (model not called)")
+            log.info("gate: pending cancellation + clear 'yes' -> executing in code (model not called)")
             result = _execute_cancellation(ctx, session)
             gate_call = {"n": 0, "tool": "cancel_subscription (gate)", "args": {}, "result": result}
             reply = CANCELLED_REPLY if result.get("success") else CANCEL_FAILED_REPLY
@@ -327,7 +332,7 @@ def handle_message(ctx: RequestContext, session: Session, user_input: str) -> tu
             session.contents.append({"role": "model", "parts": [{"text": reply}]})
             return reply, [gate_call]
         else:
-            print("  [GATE] pending_cancellation cleared: next message was not a clear 'yes'")
+            log.info("gate: pending cancellation cleared, next message was not a clear 'yes'")
             model_input = ABANDON_NOTE + user_input
 
     try:
@@ -340,18 +345,34 @@ def handle_message(ctx: RequestContext, session: Session, user_input: str) -> tu
 
 
 def chat(ctx: RequestContext, store: SqliteSessionStore, thread_id: str,
-         user_input: str) -> tuple[str, list[dict]]:
-    """One customer message, end to end: load the thread, run the turn, save the thread.
-    This is what an API endpoint calls. Only one turn runs per thread at a time."""
+         user_input: str, guard: Guardrails | None = None) -> tuple[str, list[dict]]:
+    """One customer message, end to end: guardrails, load the thread, run the turn, save the thread.
+    This is what an API endpoint calls. Only one turn runs per thread at a time.
+    Production callers must pass a Guardrails (input limits, rate limit, token budgets);
+    None exists only so unit tests can exercise the agent without it."""
+    if guard is not None:
+        verdict = guard.admit(ctx.user, user_input)
+        if not verdict.ok:
+            return verdict.reply, []  # refused before any model call or session write
+        user_input = verdict.text
     try:
         session = store.acquire(ctx.user, thread_id)
     except SessionBusy:
         return BUSY_REPLY, []
+    meter = llm.UsageMeter()
+    meter_token = llm.current_meter.set(meter)
     try:
         result = handle_message(ctx, session, user_input)
     except BaseException:
         store.release(ctx.user, thread_id)  # state on disk stays as it was before this turn
         raise
+    finally:
+        llm.current_meter.reset(meter_token)
+        if guard is not None:
+            try:
+                guard.record_tokens(ctx.user, meter.tokens)
+            except Exception:
+                log.exception("could not record token usage")  # never fail the customer's reply for this
     store.save(ctx.user, session)
     return result
 
@@ -361,10 +382,11 @@ def chat(ctx: RequestContext, store: SqliteSessionStore, thread_id: str,
 # -----------------------------------------------------------------------------
 
 if __name__ == "__main__":
-    logging.basicConfig(level=logging.INFO, format="%(levelname)s %(name)s: %(message)s")
+    setup_logging()  # every log line is redacted (see PRIVACY.md)
     from brewmail.rag import retriever
     retriever.build()  # explicit startup step; importing rag does nothing
     store = SqliteSessionStore()
+    guard = Guardrails()
     # CLI only: a fixture user. The API (Sprint 3) builds ctx from auth.
     ctx = make_test_context(audit=SqliteAuditLog())
     # Pass a thread id to resume a conversation: python -m brewmail.agent <thread_id>
@@ -374,5 +396,5 @@ if __name__ == "__main__":
         user_input = input("You: ")
         if user_input.lower() == "exit":
             break
-        reply, _calls = chat(ctx, store, thread_id, user_input)
+        reply, _calls = chat(ctx, store, thread_id, user_input, guard)
         print(f"\nAssistant: {reply}\n")

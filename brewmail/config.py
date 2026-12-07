@@ -47,6 +47,19 @@ SESSION_TTL_S = int(os.getenv("BREWMAIL_SESSION_TTL_S", str(24 * 3600)))      # 
 PENDING_CANCEL_TTL_S = int(os.getenv("BREWMAIL_PENDING_CANCEL_TTL_S", "300"))  # a "reply yes" request goes stale after 5 min
 SESSION_LEASE_S = int(os.getenv("BREWMAIL_SESSION_LEASE_S", "90"))            # one turn per thread at a time; lease frees itself
 
+# --- Abuse protection (brewmail/guardrails.py) ---------------------------------
+MAX_INPUT_CHARS = int(os.getenv("BREWMAIL_MAX_INPUT_CHARS", "2000"))
+RATE_LIMIT_MESSAGES = int(os.getenv("BREWMAIL_RATE_LIMIT_MESSAGES", "20"))     # per user ...
+RATE_LIMIT_WINDOW_S = int(os.getenv("BREWMAIL_RATE_LIMIT_WINDOW_S", "300"))    # ... per 5 minutes
+USER_DAILY_TOKEN_BUDGET = int(os.getenv("BREWMAIL_USER_DAILY_TOKENS", "300000"))   # rolling 24 h; one turn can overshoot
+GLOBAL_DAILY_TOKEN_ALARM = int(os.getenv("BREWMAIL_GLOBAL_TOKEN_ALARM", "2000000"))  # log CRITICAL (wire to paging)
+GLOBAL_DAILY_TOKEN_CAP = int(os.getenv("BREWMAIL_GLOBAL_TOKEN_CAP", "5000000"))      # hard stop: refuse new turns
+ALARM_REPEAT_S = 3600                                                          # re-alarm at most hourly
+
+# --- Retention (see PRIVACY.md) -------------------------------------------------
+AUDIT_RETENTION_DAYS = int(os.getenv("BREWMAIL_AUDIT_RETENTION_DAYS", "365"))
+USAGE_RETENTION_S = 2 * 24 * 3600
+
 # --- Agent limits ------------------------------------------------------------
 MAX_TOOL_CALLS_PER_TURN = int(os.getenv("BREWMAIL_MAX_TOOL_CALLS", "5"))
 

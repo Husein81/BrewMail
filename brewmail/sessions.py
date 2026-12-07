@@ -163,6 +163,11 @@ class SqliteAuditLog:
                 "INSERT INTO audit_log (ts, user_email, thread_id, action, outcome) VALUES (?, ?, ?, ?, ?)",
                 (self.clock(), user.email, thread_id, action, outcome))
 
+    def purge_older_than(self, days: float) -> int:
+        """Retention job: the only thing that ever deletes audit rows."""
+        with closing(_connect(self.path)) as conn:
+            return conn.execute("DELETE FROM audit_log WHERE ts < ?", (self.clock() - days * 86400,)).rowcount
+
     def entries(self) -> list[dict]:
         with closing(_connect(self.path)) as conn:
             rows = conn.execute("SELECT ts, user_email, thread_id, action, outcome FROM audit_log ORDER BY id").fetchall()

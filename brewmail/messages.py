@@ -31,5 +31,11 @@ UNAVAILABLE_REPLY = (
 )
 BUSY_REPLY = "I'm still working on your previous message. Please wait a moment and try again."
 
+# Abuse protection. No numbers: limits are configuration and may change.
+EMPTY_REPLY = "Please type a message and I'll do my best to help."
+TOO_LONG_REPLY = f"That message is too long for me to handle. Please shorten it, or contact {SUPPORT_EMAIL}."
+RATE_LIMIT_REPLY = "You're sending messages too quickly. Please wait a moment and try again."
+BUDGET_REPLY = f"You've reached the usage limit for this assistant for now. Please try again later, or contact {SUPPORT_EMAIL}."
+
 # RAG-only answers when nothing relevant was retrieved.
 NO_INFO_REPLY = f"I don't have information on that. Please contact {SUPPORT_EMAIL}."

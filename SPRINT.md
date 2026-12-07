@@ -92,8 +92,8 @@ These are the gaps between "works on my laptop" and "customers can use it".
 - [ ] Run each case 3x to measure **flakiness** (the model is non-deterministic). Track pass rate, not a single pass/fail.
 - [ ] Add a regression runner that writes one JSON/markdown report per run and compares it with the last good baseline.
 - [ ] **CI gate:** deterministic tests on every push; the live eval suite on demand and nightly. Block merges on a security failure or a drop below the agreed pass rate.
-- [ ] **Guardrails:** max input length, strip control characters, rate limit per user (for example 20 messages per 5 min), daily token budget per user, and a global spend alarm.
-- [ ] **PII hygiene:** decide what is logged, redact emails and addresses in logs, and set retention.
+- [x] **Guardrails:** max input length, strip control characters, rate limit per user (for example 20 messages per 5 min), daily token budget per user, and a global spend alarm.
+- [x] **PII hygiene:** decide what is logged, redact emails and addresses in logs, and set retention.
 - [ ] Write a short **threat model** (one page): what an attacker could try and which test covers each.
 
 **Done when:** you have a baseline report you trust, security cases are 100%, overall pass rate meets the target below, and a deliberate prompt break gets caught by CI.

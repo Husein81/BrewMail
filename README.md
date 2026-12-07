@@ -20,6 +20,8 @@ brewmail/        the package
   repos.py         User, RequestContext, and the orders/subscriptions/audit repos (fake in-memory)
   sessions.py      SQLite conversation store (per user + thread, TTL, one turn at a time) and audit log
   messages.py      every fixed customer-facing text, checked against docs/ by tests
+  guardrails.py    input cleaning, rate limit, per-user and global token budgets, spend alarm
+  pii.py           log redaction (see PRIVACY.md)
   agent.py         hand-built tool-calling agent + code-enforced cancel gate
   agent_lg.py      same agent rebuilt with LangGraph
   utils/           helpers (request throttling for evals)

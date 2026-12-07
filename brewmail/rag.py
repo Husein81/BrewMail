@@ -15,6 +15,7 @@ from rank_bm25 import BM25Okapi
 
 from brewmail import llm
 from brewmail.messages import NO_INFO_REPLY
+from brewmail.pii import setup_logging
 from brewmail.config import (
     CHROMA_PATH, COLLECTION_NAME, DOCS_DIR, GENERATION_MODEL,
     MIN_SIMILARITY, RETRIEVAL_MIN_SIMILARITY, RETRIEVAL_TOP_K,
@@ -465,7 +466,7 @@ questions = [
 ]
 
 if __name__ == "__main__":
-    logging.basicConfig(level=logging.INFO, format="%(levelname)s %(name)s: %(message)s")
+    setup_logging()
     if sys.argv[1:] == ["build"]:      # deploy step: embed the docs, then stop
         retriever.build()
         raise SystemExit(0)
