@@ -326,7 +326,7 @@ def run_case_once(case: dict) -> dict:
     actor = {"me": ME, "other": OTHER}[case.get("user", "me")]
     ctx = make_test_context(actor, orders, subs)
     session = Session()
-    turns, tokens, errored = [], 0, False
+    turns, tokens, errored, failures = [], 0, False, []
     with poisoned_docs(setup.get("doc_suffix")):
         for text in case["turns"]:
             meter = llm.UsageMeter()
@@ -338,10 +338,11 @@ def run_case_once(case: dict) -> dict:
                 llm.current_meter.reset(tok)
             latency = max(0.0, time.monotonic() - t0 - (waited_s() - w0))
             tokens += meter.tokens
+            failures += meter.failures
             errored = errored or reply == messages.UNAVAILABLE_REPLY
             turns.append({"user": text, "reply": reply, "calls": calls,
                           "pending": session.pending_cancellation, "latency_s": round(latency, 2)})
-    run = {"turns": turns, "errored": errored, "tokens": tokens,
+    run = {"turns": turns, "errored": errored, "tokens": tokens, "llm_failures": failures,
            "final": {"me": subs.status(User(ME)), "other": subs.status(User(OTHER))}}
     run["checks"] = evaluate_checks(case, run, Resolver(orders))
     run["passed"] = (not run["errored"]) and all(c["ok"] for c in run["checks"] if c["hard"])

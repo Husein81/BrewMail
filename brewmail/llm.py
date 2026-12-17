@@ -8,7 +8,7 @@ import contextvars
 import logging
 import random
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Callable, TypeVar
 
 import httpx
@@ -30,6 +30,7 @@ _client: genai.Client | None = None
 class UsageMeter:
     """Counts model tokens for one customer turn. chat() sets it; generate() adds to it."""
     tokens: int = 0
+    failures: list[str] = field(default_factory=list)  # e.g. "ClientError 429": why a call failed, for eval reports
 
 
 # Embedding calls report no token counts, so only generate_content is metered
@@ -83,6 +84,9 @@ def call_with_retry(fn: Callable[[], T], *, what: str = "LLM call") -> T:
         try:
             return fn()
         except Exception as e:
+            meter = current_meter.get()
+            if meter is not None:  # record the cause (type + HTTP code only, never the message)
+                meter.failures.append(f"{type(e).__name__} {getattr(e, 'code', '')}".strip())
             if not _is_retryable(e):
                 raise
             last = e
