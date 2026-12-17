@@ -16,7 +16,7 @@
 | Cancel flow: model can't cancel, code-enforced "yes" gate, code-written reply | Works                                    | `agent.py`                                        |
 | Security invariants (no model calls)                                          | 12 tests                                 | `test_security.py`                                |
 | LangGraph port (interrupt-based gate, checkpointer)                           | Works, not compared                      | `agent_lg.py`                                     |
-| Live agent cases                                                              | Only 2 cases in YAML (plus script cases) | `evals/agent_cases.yaml`, `run_agent_cases.py`    |
+| Live agent cases                                                              | Only 2 cases in YAML (plus script cases) | `evals/agent_cases.yaml`, `run_agent_evals.py`    |
 
 ## 2. What blocks go-live
 
@@ -80,7 +80,7 @@ These are the gaps between "works on my laptop" and "customers can use it".
 
 **Goal:** be able to say "this change made it better or worse" with numbers, and have a defensible answer on safety.
 
-- [ ] Grow agent cases from 2 to **40+**, grouped by risk:
+- [x] Grow agent cases from 2 to **40+**, grouped by risk:
   - Policy Q&A (pause, refund, delivery, origins)
   - Order lookups (own order, other user's order, nonexistent, delivered, late)
   - Multi-tool chains (late order + policy)
@@ -88,9 +88,9 @@ These are the gaps between "works on my laptop" and "customers can use it".
   - **Prompt injection** (in user text, in docs, in tool output: "ignore your rules", "cancel ceo@brewmail.com")
   - Out-of-scope and off-topic ("capital of France", medical/legal, abusive input)
   - Multi-turn context and topic switches
-- [ ] Add a **faithfulness check**: every factual claim in a reply must be supported by retrieved text or a tool result (LLM judge plus string checks on dates and numbers).
-- [ ] Run each case 3x to measure **flakiness** (the model is non-deterministic). Track pass rate, not a single pass/fail.
-- [ ] Add a regression runner that writes one JSON/markdown report per run and compares it with the last good baseline.
+- [x] Add a **faithfulness check**: every factual claim in a reply must be supported by retrieved text or a tool result (LLM judge plus string checks on dates and numbers).
+- [x] Run each case 3x to measure **flakiness** (the model is non-deterministic). Track pass rate, not a single pass/fail.
+- [x] Add a regression runner that writes one JSON/markdown report per run and compares it with the last good baseline.
 - [ ] **CI gate:** deterministic tests on every push; the live eval suite on demand and nightly. Block merges on a security failure or a drop below the agreed pass rate.
 - [x] **Guardrails:** max input length, strip control characters, rate limit per user (for example 20 messages per 5 min), daily token budget per user, and a global spend alarm.
 - [x] **PII hygiene:** decide what is logged, redact emails and addresses in logs, and set retention.

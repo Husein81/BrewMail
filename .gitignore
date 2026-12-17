@@ -27,3 +27,4 @@ evals/results-*.json
 .idea/
 .DS_Store
 Thumbs.db
+evals/reports/

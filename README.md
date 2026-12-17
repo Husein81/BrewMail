@@ -26,7 +26,7 @@ brewmail/        the package
   agent_lg.py      same agent rebuilt with LangGraph
   utils/           helpers (request throttling for evals)
 tests/           deterministic security tests + live end-to-end agent cases
-evals/           RAG eval cases and runner
+evals/           RAG evals, and the agent eval harness (agent_cases.yaml + run_agent_evals.py)
 docs/            the BrewMail knowledge base (markdown)
 archive/         legacy lesson scripts (not maintained)
 ```
@@ -65,7 +65,8 @@ python -m brewmail.rag         # run the sample RAG questions
 
 ```powershell
 pytest                                  # offline: security + resilience tests, no API key or network
-python -m tests.run_agent_cases         # live end-to-end agent cases (calls Gemini; results can vary)
+python -m evals.run_agent_evals --quick  # live agent evals, 1 run per case (calls Gemini); drop --quick for 3 runs
+python -m evals.run_agent_evals --only injection   # one group, or case ids
 python -m evals.run_evals full          # RAG evals; modes: full | no_rerank | no_hybrid | baseline
 ```
 
