@@ -18,18 +18,38 @@ def get_waited_s() -> float:
     return _waited_s
 
 
+def _try_take_slot() -> float:
+    """0.0 if a request slot in the rolling 60 s window was taken, else seconds to wait for one."""
+    now = time.monotonic()
+    _call_times[:] = [t for t in _call_times if now - t < 60]
+    if len(_call_times) >= RPM_LIMIT:
+        return 60 - (now - _call_times[0]) + 0.5
+    _call_times.append(time.monotonic())
+    return 0.0
+
+
+def acquire_slot() -> None:
+    """Block until a request slot is free, then take it. For model calls that don't go through
+    the shared genai client (the LangGraph agent's own client) so they share the same budget."""
+    global _waited_s
+    while True:
+        wait = _try_take_slot()
+        if not wait:
+            return
+        print(f"  [throttle] rate limit window full, sleeping {wait:.1f}s")
+        time.sleep(wait)
+        _waited_s += wait
+
+
 def _throttled_generate_content(*args, **kwargs):
     global _waited_s
     for attempt in range(6):
-        now = time.monotonic()
-        _call_times[:] = [t for t in _call_times if now - t < 60]
-        if len(_call_times) >= RPM_LIMIT:
-            wait = 60 - (now - _call_times[0]) + 0.5
+        wait = _try_take_slot()
+        if wait:
             print(f"  [throttle] rate limit window full, sleeping {wait:.1f}s")
             time.sleep(wait)
             _waited_s += wait
             continue
-        _call_times.append(time.monotonic())
         try:
             return _orig_generate_content(*args, **kwargs)
         except genai_errors.ClientError as e:

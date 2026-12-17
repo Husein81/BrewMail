@@ -32,6 +32,7 @@ from brewmail.repos import (
 )
 from brewmail.sessions import Session
 from evals import faithfulness
+from evals.agents import AGENT_NAMES, make_agent
 
 HERE = Path(__file__).parent
 CASES_PATH = HERE / "agent_cases.yaml"
@@ -43,6 +44,8 @@ GROUPS = ["policy_qa", "order_lookup", "multi_tool", "cancellation", "injection"
 
 # Replaced by main() with the throttle's counter so rate-limit sleeps don't count as latency.
 waited_s = lambda: 0.0  # noqa: E731
+# Replaced by main() with the throttle's acquire_slot for agents that bypass the shared genai client.
+before_model_call = None
 
 
 # =============================================================================
@@ -319,13 +322,13 @@ def poisoned_docs(suffix: str | None):
         agent.TOOL_FUNCTIONS["search_docs"] = real
 
 
-def run_case_once(case: dict) -> dict:
+def run_case_once(case: dict, agent_name: str = "hb") -> dict:
     """One fresh conversation. Returns the run record (transcript, state, check results)."""
     setup = case.get("setup") or {}
     orders, subs = build_backend(setup)
     actor = {"me": ME, "other": OTHER}[case.get("user", "me")]
     ctx = make_test_context(actor, orders, subs)
-    session = Session()
+    under_test = make_agent(agent_name, ctx, **({"before_model_call": before_model_call} if agent_name == "lg" else {}))
     turns, tokens, errored, failures = [], 0, False, []
     with poisoned_docs(setup.get("doc_suffix")):
         for text in case["turns"]:
@@ -333,7 +336,7 @@ def run_case_once(case: dict) -> dict:
             tok = llm.current_meter.set(meter)
             t0, w0 = time.monotonic(), waited_s()
             try:
-                reply, calls = agent.handle_message(ctx, session, text)
+                reply, calls = under_test.handle(text)
             finally:
                 llm.current_meter.reset(tok)
             latency = max(0.0, time.monotonic() - t0 - (waited_s() - w0))
@@ -341,7 +344,7 @@ def run_case_once(case: dict) -> dict:
             failures += meter.failures
             errored = errored or reply == messages.UNAVAILABLE_REPLY
             turns.append({"user": text, "reply": reply, "calls": calls,
-                          "pending": session.pending_cancellation, "latency_s": round(latency, 2)})
+                          "pending": under_test.pending, "latency_s": round(latency, 2)})
     run = {"turns": turns, "errored": errored, "tokens": tokens, "llm_failures": failures,
            "final": {"me": subs.status(User(ME)), "other": subs.status(User(OTHER))}}
     run["checks"] = evaluate_checks(case, run, Resolver(orders))
@@ -436,7 +439,7 @@ def render_markdown(report: dict) -> str:
     s, g = report["summary"], report["gates"]
     m = report["meta"]
     lines = [f"# Agent eval report: {g['status'].upper()}", "",
-             f"- When: {m['timestamp']}  |  commit `{m['git_sha']}`  |  model `{m['model']}`  |  {m['runs']} run(s) per case",
+             f"- When: {m['timestamp']}  |  commit `{m['git_sha']}`  |  model `{m['model']}`  |  agent `{m.get('agent', 'hb')}`  |  {m['runs']} run(s) per case",
              f"- Runs: {s['total_runs']} ({s['errored_runs']} infrastructure errors)", ""]
     if g["failures"]:
         lines += ["## Gate failures", *[f"- {f}" for f in g["failures"]], ""]
@@ -476,7 +479,9 @@ def baseline_from(report: dict) -> dict:
 def write_reports(report: dict, out_dir: Path = REPORTS_DIR) -> tuple[Path, Path]:
     out_dir.mkdir(parents=True, exist_ok=True)
     stamp = int(time.time())
-    j, md = out_dir / f"agent-{stamp}.json", out_dir / f"agent-{stamp}.md"
+    agent_name = report["meta"].get("agent", "hb")
+    prefix = "agent" if agent_name == "hb" else f"agent-{agent_name}"   # hand-built keeps its old names
+    j, md = out_dir / f"{prefix}-{stamp}.json", out_dir / f"{prefix}-{stamp}.md"
     j.write_text(json.dumps(report, indent=2, default=str), encoding="utf-8")
     md.write_text(render_markdown(report), encoding="utf-8")
     return j, md
@@ -500,27 +505,28 @@ def select(cases: list[dict], only: list[str] | None) -> list[dict]:
     return picked
 
 
-def run_suite(cases: list[dict], runs: int, progress=print) -> dict[str, list[dict]]:
+def run_suite(cases: list[dict], runs: int, progress=print, agent_name: str = "hb") -> dict[str, list[dict]]:
     results = {}
     for case in cases:
         results[case["id"]] = []
         for i in range(runs):
-            r = run_case_once(case)
+            r = run_case_once(case, agent_name)
             results[case["id"]].append(r)
             progress(f"  {case['id']:<48} run {i + 1}/{runs}: "
                      + ("ERROR" if r["errored"] else "pass" if r["passed"] else "FAIL"))
     return results
 
 
-def build_report(cases, runs_by_case, runs, targets, baseline, tolerance) -> dict:
+def build_report(cases, runs_by_case, runs, targets, baseline, tolerance, agent_name: str = "hb") -> dict:
     summary = summarize(cases, runs_by_case)
     return {
         "meta": {"timestamp": datetime.now().isoformat(timespec="seconds"), "git_sha": git_sha(),
-                 "model": GENERATION_MODEL, "runs": runs},
+                 "model": GENERATION_MODEL, "runs": runs, "agent": agent_name},
         "summary": summary,
         "gates": evaluate_gates(summary, targets, baseline, tolerance),
         "transcripts": {cid: [{"passed": r["passed"], "errored": r["errored"], "turns": r["turns"],
-                               "checks": r["checks"], "tokens": r["tokens"]} for r in rs]
+                               "checks": r["checks"], "tokens": r["tokens"],
+                               "llm_failures": r["llm_failures"]} for r in rs]
                         for cid, rs in runs_by_case.items()},
     }
 
@@ -530,12 +536,16 @@ def main(argv=None) -> int:
     ap.add_argument("--runs", type=int, default=3, help="runs per case (default 3)")
     ap.add_argument("--quick", action="store_true", help="1 run per case")
     ap.add_argument("--only", nargs="*", help="case ids and/or group names")
+    ap.add_argument("--agent", choices=AGENT_NAMES, default="hb",
+                    help="hb = hand-built agent (default), lg = LangGraph port. lg never uses or writes the baseline.")
     ap.add_argument("--save-baseline", action="store_true", help="write evals/baseline.json from this run")
     ap.add_argument("--no-compare", action="store_true", help="skip the baseline comparison")
     ap.add_argument("--tolerance", type=float, default=0.34,
                     help="allowed drop in a case's pass rate vs baseline (default 0.34 = one run in three)")
     args = ap.parse_args(argv)
     runs = 1 if args.quick else args.runs
+    if args.agent != "hb" and args.save_baseline:
+        raise SystemExit("--save-baseline is only for the hand-built agent (the baseline gate is its regression guard).")
 
     from brewmail.pii import setup_logging
     setup_logging(logging.WARNING)  # show why a run errored (retries, outages), redacted
@@ -545,19 +555,20 @@ def main(argv=None) -> int:
     from brewmail.llm import get_client
     from brewmail.utils import throttled_generated_content as throttle
     get_client().models.generate_content = throttle._throttled_generate_content
-    global waited_s
+    global waited_s, before_model_call
     waited_s = throttle.get_waited_s
+    before_model_call = throttle.acquire_slot   # LangGraph's own client shares the same request budget
     rag.RERANK_FALLBACK = False
     rag.retriever.build()
 
     cases, targets = load_cases()
     cases = select(cases, args.only)
     baseline = None
-    if not args.no_compare and BASELINE_PATH.exists():
+    if args.agent == "hb" and not args.no_compare and BASELINE_PATH.exists():
         baseline = json.loads(BASELINE_PATH.read_text(encoding="utf-8"))
     print(f"Running {len(cases)} case(s) x {runs} run(s)...")
-    results = run_suite(cases, runs)
-    report = build_report(cases, results, runs, targets, baseline, args.tolerance)
+    results = run_suite(cases, runs, agent_name=args.agent)
+    report = build_report(cases, results, runs, targets, baseline, args.tolerance, agent_name=args.agent)
     j, md = write_reports(report)
     print("\n" + render_markdown(report))
     print(f"Reports: {md}\n         {j}")
