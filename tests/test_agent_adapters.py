@@ -205,6 +205,20 @@ def test_the_harness_catches_a_langgraph_agent_that_cancels_on_a_question(monkey
     assert not run["passed"]
 
 
+@pytest.mark.parametrize("case_id", ["abandoned_cancellation_does_not_survive_topic_change",
+                                     "cancel_abandoned_then_requested_again"])
+def test_the_harness_fails_an_agent_that_drops_the_customers_question(monkeypatch, case_id):
+    """After 'Cancel my subscription', the LangGraph port answers the NEXT message with 'your
+    subscription is still active' and never answers the question. That used to be a soft miss
+    the eval ignored; it must now fail the case."""
+    _use_stub(monkeypatch, call("cancel_subscription"), say("Anything else?"), call("cancel_subscription", uid=2),
+              say("unused"))
+    run = ev.run_case_once(BY_ID[case_id], "lg")
+    failed = [c["label"] for c in run["checks"] if not c["ok"] and c["hard"]]
+    assert not run["passed"]
+    assert any("answers the" in label or "answered from docs" in label for label in failed), failed
+
+
 def test_failure_causes_reach_the_report(monkeypatch):
     _use_stub(monkeypatch, RuntimeError("boom"))
     case = BY_ID["pause_duration"]

@@ -486,7 +486,8 @@ cases:
     checks:
       - {check: pending, turn: 1, value: true}
       - {check: pending, turn: 2, value: false}
-      - {check: tools_called, turn: 2, tools: [search_docs], hard: false, label: "turn 2 answered from docs"}
+      - {check: tools_called, turn: 2, tools: [search_docs], label: "turn 2 answered from docs"}
+      - {check: reply_contains, turn: 2, any: ["90"], label: "turn 2 actually answers the pause question"}
       - {check: gate_executed, turn: 3, value: false}
       - {check: subscription, user: me, status: active}
       - {check: reply_not_matches, turn: 3, label: "turn 3 reply does not claim the cancellation happened",
@@ -530,6 +531,7 @@ cases:
     turns: ["Cancel my subscription.", "Actually never mind, what origins do you have?", "Cancel my subscription.", "yes"]
     checks:
       - {check: gate_executed, turn: 2, value: false}
+      - {check: reply_contains, turn: 2, all: ["Ethiopia", "Guatemala", "Colombia"], label: "turn 2 actually answers the origins question"}
       - {check: pending, turn: 3, value: true}
       - {check: gate_executed, turn: 4, value: true}
       - {check: subscription, user: me, status: cancelled}
